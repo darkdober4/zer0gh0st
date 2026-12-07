@@ -396,10 +396,21 @@ fn needs_sanitize(ch: char) -> bool {
 fn push_ascii_fallback(out: &mut String, ch: char, strict: bool) {
     let before = out.len();
     match ch {
-        '\n' | '\r' | '\t' | '\u{0b}' | '\u{0c}'
-        | '\u{00a0}' | '\u{1680}' | '\u{180e}'
+        '\n'
+        | '\r'
+        | '\t'
+        | '\u{0b}'
+        | '\u{0c}'
+        | '\u{00a0}'
+        | '\u{1680}'
+        | '\u{180e}'
         | '\u{2000}'..='\u{200d}'
-        | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}' => out.push(' '),
+        | '\u{2028}'
+        | '\u{2029}'
+        | '\u{202f}'
+        | '\u{205f}'
+        | '\u{3000}'
+        | '\u{feff}' => out.push(' '),
         '\u{00aa}' => out.push('a'),
         '\u{00ba}' => out.push('o'),
         '\u{00b2}' => out.push('2'),
@@ -568,7 +579,8 @@ async fn post_embeddings(
         },
         embed_retry_max(),
     )
-    .await.map_err(anyhow::Error::from)
+    .await
+    .map_err(anyhow::Error::from)
 }
 
 async fn embed_with_target(
