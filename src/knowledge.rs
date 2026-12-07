@@ -381,6 +381,9 @@ pub(crate) fn open() -> Result<Connection> {
     }
 
     drop(map);
+    // I/O mappe en memoire : accelere les gros scans de BLOB (recherche
+    // vectorielle). Best effort : ignore si la plateforme ne le supporte pas.
+    let _ = c.pragma_update(None, "mmap_size", 256i64 * 1024 * 1024);
     Ok(c)
 }
 
@@ -3744,6 +3747,8 @@ mod tests {
             }
             c.execute_batch("COMMIT").unwrap();
 
+            c.pragma_update(None, "mmap_size", 256i64 * 1024 * 1024)
+                .ok();
             let t = Instant::now();
             let cold = top_k_cached(&c, &db, "e", &qv, 10).unwrap();
             let cold_ms = t.elapsed().as_secs_f64() * 1000.0;
