@@ -7016,115 +7016,97 @@ fn draw_location(f: &mut Frame, area: Rect) {
     f.render_widget(Paragraph::new(line), area);
 }
 
+// `contains_key`/`insert` : l'API `entry` forcerait a deplacer le gros bloc de
+// rendu dans une closure et a perdre la distinction hit/miss lisible. Le cout
+// est nul (un lookup par message, pas par ligne).
+#[allow(clippy::map_entry)]
 fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) {
     let t_draw = std::time::Instant::now();
     let mut cache_hits = 0usize;
     let mut cache_misses = 0usize;
     let w = area.width as usize;
     let width = area.width;
-    let mut lines: Vec<Line> = Vec::new();
-    lines.push(Line::from(""));
 
-    // Invalidation simple et sûre : tout changement de nombre de messages
-    // (nouveau tour, compaction, chargement de session, /clear) vide le cache.
-    // Invalidation incrementale : un ajout en fin d'historique ne deplace pas
-    // les indices precedents, donc les entrees de cache restent valides. On ne
-    // vide que si l'historique retrecit (compaction, /clear, chargement) ou si
-    // la sentinelle `usize::MAX` demande un vidage complet.
+    // Invalidation du cache de messages (inchange).
     let n_msgs = app.messages.len();
     if app.chat_cache_len != n_msgs && n_msgs <= app.chat_cache_len {
         app.chat_cache.clear();
     }
     app.chat_cache_len = n_msgs;
-    // Garde-fou mémoire : un historique édité peut créer des clés orphelines.
     if app.chat_cache.len() > 4 * n_msgs + 64 {
         app.chat_cache.clear();
     }
-    // Les empreintes sont indexées par position : un changement de longueur
-    // invalide tout le vecteur (les indices peuvent être réutilisés).
     if app.fingerprints.len() != app.messages.len() {
         app.fingerprints.clear();
     }
 
-    app.block_ranges.clear();
+    // Passe 1 : s'assurer que chaque message est rendu (cache) et compter ses
+    // lignes. Aucune ligne n'est clonee ici : cout O(nb messages), pas O(lignes).
+    let mut counts: Vec<usize> = Vec::with_capacity(n_msgs);
+    let mut is_block: Vec<bool> = Vec::with_capacity(n_msgs);
+    let mut keys: Vec<Option<(usize, u16, u64)>> = Vec::with_capacity(n_msgs);
+    let mut card_cache: std::collections::HashMap<usize, Vec<Line<'static>>> =
+        std::collections::HashMap::new();
     {
-        // `messages` et `chat_cache` sont deux champs distincts : on les emprunte
-        // séparément (le compilateur ne sait pas le faire via `app`).
         let App {
             messages,
             chat_cache,
-            block_ranges,
             card_by_msg,
             fingerprints,
             ..
         } = app;
         for (mi, m) in messages.iter().enumerate() {
-            // Emprunt, pas clone : le clone etait paye a chaque frame pour
-            // tous les messages, avant meme de consulter le cache.
-            let text: &str = m.content.as_deref().unwrap_or("");
-            let key = (mi, width, fingerprint_cached(fingerprints, mi, m));
-            let start = lines.len();
-
-            // Carte colorée de tool call : on rend le corps wrappé coloré
-            // (barre d'accent à gauche) au lieu de la notice texte.
             if let Some(card) = card_by_msg.get(&mi) {
-                lines.extend(cards::render_card_lines(card, width));
-                block_ranges.push((start as u16, (lines.len() as u16).saturating_sub(1), mi));
+                let v = cards::render_card_lines(card, width);
+                counts.push(v.len());
+                is_block.push(true);
+                keys.push(None);
+                card_cache.insert(mi, v);
                 continue;
             }
-
-            // Sorties d'outils : repliées par défaut, dépliées bloc par bloc.
-            if m.role == "tool" {
-                if let Some(cached) = chat_cache.get(&key) {
-                    cache_hits += 1;
-                    lines.extend(cached.iter().cloned());
-                } else {
-                    cache_misses += 1;
-                    let before = lines.len();
+            let text: &str = m.content.as_deref().unwrap_or("");
+            let key = (mi, width, fingerprint_cached(fingerprints, mi, m));
+            if !chat_cache.contains_key(&key) {
+                cache_misses += 1;
+                let mut buf: Vec<Line<'static>> = Vec::new();
+                if m.role == "tool" {
                     let total = text.lines().count();
                     if m.expanded {
                         let capped: String = text.lines().take(200).collect::<Vec<_>>().join("\n");
-                        push_message(&mut lines, &m.role, &capped, w);
+                        push_message(&mut buf, &m.role, &capped, w);
                         if total > 200 {
-                            push_message(&mut lines, "notice", "   … (tronqué à 200 lignes)", w);
+                            push_message(&mut buf, "notice", "   … (tronqué à 200 lignes)", w);
                         }
                     } else {
                         let preview: String = text.lines().take(3).collect::<Vec<_>>().join("\n");
-                        push_message(&mut lines, &m.role, &preview, w);
+                        push_message(&mut buf, &m.role, &preview, w);
                         if total > 3 {
-                            // Sur le thème paper, des hachures de dessin
-                            // technique au lieu de points de suspension.
                             let more = total - 3;
                             let text = if theme::active().id == "paper" {
                                 format!("   ▚▚▚ {more} ligne(s) — clic droit ou Ctrl+O")
                             } else {
                                 format!("   … {more} ligne(s) de plus — clic droit ou Ctrl+O")
                             };
-                            push_message(&mut lines, "notice", &text, w);
+                            push_message(&mut buf, "notice", &text, w);
                         }
                     }
-                    let rendered: Vec<Line<'static>> = lines[before..].to_vec();
-                    chat_cache.insert(key, rendered);
+                } else {
+                    push_message(&mut buf, &m.role, text, w);
                 }
-                block_ranges.push((start as u16, (lines.len() as u16).saturating_sub(1), mi));
-            } else if let Some(cached) = chat_cache.get(&key) {
-                cache_hits += 1;
-                lines.extend(cached.iter().cloned());
+                chat_cache.insert(key, buf);
             } else {
-                cache_misses += 1;
-                let before = lines.len();
-                push_message(&mut lines, &m.role, text, w);
-                let rendered: Vec<Line<'static>> = lines[before..].to_vec();
-                chat_cache.insert(key, rendered);
+                cache_hits += 1;
             }
+            let c = chat_cache.get(&key).map(|v| v.len()).unwrap_or(0);
+            counts.push(c);
+            is_block.push(m.role == "tool");
+            keys.push(Some(key));
         }
     }
 
+    // Rendu du stream (borne) : calcule avant le total pour la fenetre.
+    let mut stream_lines: Vec<Line<'static>> = Vec::new();
     if app.streaming {
-        // Rendu incremental ancre sur le buffer COMPLET (prefixe stable).
-        // Ne jamais ancre le cache sur une fenetre glissante (`text_tail`) :
-        // le prefixe change a chaque frame et invalide le cache systematiquement.
-        // Corpus : cle de cache stable (+ version), calcul incremental, borne.
         if !app.reasoning_text.is_empty() {
             let r = render_stream_cached(
                 &mut app.reason_cache,
@@ -7134,12 +7116,12 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) {
                 w,
                 true,
             );
-            lines.extend(r);
+            stream_lines.extend(r);
         }
         let full = app.streaming_text.as_str();
         if full.is_empty() {
             push_block(
-                &mut lines,
+                &mut stream_lines,
                 " \u{1f5b3} ",
                 theme::accent(),
                 "\u{2026}",
@@ -7156,19 +7138,19 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) {
                 w,
                 false,
             );
-            lines.extend(r);
+            stream_lines.extend(r);
         }
     } else {
-        // Fin de tour / pause : la prochaine reprise repart d'un buffer neuf.
-        // C'est la « version » du cache (corpus §19.163/166) : sans elle, un
-        // tour qui commencerait par les memes 64 octets pourrait reutiliser un
-        // prefixe rendu du tour precedent.
         app.stream_cache.active = false;
         app.reason_cache.active = false;
     }
 
+    // Total = ligne d'entete + messages + stream. Seule la fenetre visible est
+    // rendue : cout par frame borne par la hauteur du chat, pas par l'historique.
+    let msg_lines: usize = counts.iter().sum();
+    let total_lines = 1 + msg_lines + stream_lines.len();
     let inner_h = area.height as usize;
-    let max_scroll = lines.len().saturating_sub(inner_h).min(u16::MAX as usize) as u16;
+    let max_scroll = total_lines.saturating_sub(inner_h).min(u16::MAX as usize) as u16;
     app.max_scroll = max_scroll;
     let scroll = if app.auto_scroll {
         max_scroll
@@ -7179,16 +7161,67 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) {
     app.chat_rect = area;
     app.chat_scroll = scroll;
 
-    let n_lines = lines.len();
-    let paragraph = Paragraph::new(lines).scroll((scroll, 0));
+    let view_start = scroll as usize;
+    let view_end = (view_start + inner_h).min(total_lines);
+
+    // Passe 2 : cloner UNIQUEMENT les lignes visibles.
+    let mut visible: Vec<Line<'static>> = Vec::with_capacity(inner_h + 2);
+    {
+        let App {
+            chat_cache,
+            block_ranges,
+            ..
+        } = app;
+        block_ranges.clear();
+        if view_start == 0 && view_end > view_start {
+            visible.push(Line::from(""));
+        }
+        let mut abs = 1usize;
+        for (mi, &c) in counts.iter().enumerate() {
+            let seg_start = abs;
+            let seg_end = abs + c;
+            if c > 0 && seg_end > view_start && seg_start < view_end {
+                let from = view_start.max(seg_start) - seg_start;
+                let to = view_end.min(seg_end) - seg_start;
+                if is_block[mi] {
+                    block_ranges.push((
+                        seg_start.min(u16::MAX as usize) as u16,
+                        seg_end.saturating_sub(1).min(u16::MAX as usize) as u16,
+                        mi,
+                    ));
+                }
+                if let Some(v) = card_cache.get(&mi) {
+                    visible.extend(v[from..to].iter().cloned());
+                } else if let Some(key) = keys[mi] {
+                    if let Some(v) = chat_cache.get(&key) {
+                        visible.extend(v[from..to].iter().cloned());
+                    }
+                }
+            }
+            abs = seg_end;
+        }
+    }
+    let stream_start = 1 + msg_lines;
+    if !stream_lines.is_empty()
+        && stream_start < view_end
+        && stream_start + stream_lines.len() > view_start
+    {
+        let from = view_start.max(stream_start) - stream_start;
+        let to = view_end.min(stream_start + stream_lines.len()) - stream_start;
+        visible.extend(stream_lines[from..to].iter().cloned());
+    }
+
+    let n_visible = visible.len();
+    let paragraph = Paragraph::new(visible).scroll((0, 0));
     f.render_widget(paragraph, area);
 
     let ms = t_draw.elapsed().as_millis();
     if ms >= 30 {
         slow_log(&format!(
-            "draw_chat {}ms lines={} hits={} misses={} msgs={} streaming={}",
+            "draw_chat {}ms visible={} total={} hits={} misses={} msgs={} streaming={}",
             ms,
-            n_lines,
+            n_visible,
+            total_lines,
             cache_hits,
             cache_misses,
             app.messages.len(),
@@ -9646,6 +9679,111 @@ mod tests {
 
         // Garde-fou : le cache doit couvrir l'historique figé.
         assert!(misses > 0, "cache vide : l'invalidation ne fonctionne pas");
+    }
+
+    /// Texte de l'ecran (toutes les cellules), pour les tests de rendu.
+    fn buffer_text(term: &ratatui::Terminal<ratatui::backend::TestBackend>) -> String {
+        let buf = term.backend().buffer();
+        let mut s = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                s.push_str(buf[(x, y)].symbol());
+            }
+            s.push('\n');
+        }
+        s
+    }
+
+    /// Virtualisation : seule la fenetre visible est rendue. En bas, le dernier
+    /// message et le bloc outil sont visibles ; en haut, le premier l'est.
+    #[test]
+    fn virtual_chat_renders_only_the_visible_window() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = test_app();
+        for i in 0..300 {
+            let body = format!("MARQUEUR{i:03} {}", "ligne de contenu repetee ".repeat(3));
+            app.messages.push(ChatMessage::user(body));
+        }
+        let tool_idx = app.messages.len();
+        app.messages.push(ChatMessage::tool_result(
+            "call_x".to_string(),
+            "SORTIE_OUTIL\nligne2\nligne3\nligne4\nligne5".to_string(),
+        ));
+
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+
+        // Bas (auto-scroll) : derniers messages + bloc outil visibles.
+        app.auto_scroll = true;
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let text = buffer_text(&term);
+        assert!(
+            text.contains("MARQUEUR299"),
+            "dernier message absent: {text}"
+        );
+        assert!(
+            !text.contains("MARQUEUR000"),
+            "le premier ne doit pas etre visible"
+        );
+        assert!(app.max_scroll > 0, "historique long: scroll attendu");
+        assert!(
+            app.block_ranges.iter().any(|(_, _, i)| *i == tool_idx),
+            "le bloc outil visible doit rester cliquable"
+        );
+
+        // Haut : premier message visible, dernier absent.
+        app.auto_scroll = false;
+        app.scroll = 0;
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let text = buffer_text(&term);
+        assert!(
+            text.contains("MARQUEUR000"),
+            "premier message absent: {text}"
+        );
+        assert!(
+            !text.contains("MARQUEUR299"),
+            "le dernier ne doit pas etre visible"
+        );
+    }
+
+    /// Mesure la scalabilite de `draw` en fonction du nombre de messages
+    /// (historique fige). Sert a prouver le cout O(historique) avant/apres la
+    /// virtualisation. Lancer :
+    /// `cargo test --release bench_history_scaling -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_history_scaling() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        use std::time::Instant;
+
+        for n in [200usize, 1_000, 3_000] {
+            let mut app = test_app();
+            for i in 0..n {
+                let body = format!(
+                    "Message {i}. {}",
+                    "contenu de test repete pour remplir la ligne. ".repeat(2)
+                );
+                app.messages.push(ChatMessage::user(body));
+            }
+            let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            // Warmup : rend et cache tout l'historique une fois.
+            term.draw(|f| draw(f, &mut app)).unwrap();
+            let mut v = Vec::new();
+            for _ in 0..15 {
+                let t = Instant::now();
+                term.draw(|f| draw(f, &mut app)).unwrap();
+                v.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!(
+                "HIST n={n:>4}: p50 {:.2} ms | max {:.2} ms | msgs={}",
+                v[v.len() / 2],
+                v[v.len() - 1],
+                app.messages.len()
+            );
+        }
     }
 
     /// Bench EQUITABLE avant/apres : croissance reelle du stream (0 -> ~1,29 Mo)
