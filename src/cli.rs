@@ -773,6 +773,10 @@ pub async fn entry() -> Result<()> {
         crate::local::embed_idle_watchdog().await;
     });
 
+    // Précharge le cache de vecteurs en tâche de fond (thread dédié) pour que
+    // la première recherche de connaissance soit chaude sans bloquer l'UI.
+    crate::knowledge::spawn_vector_cache_warm();
+
     tui::run(
         settings,
         system,

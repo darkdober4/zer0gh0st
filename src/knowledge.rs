@@ -1601,6 +1601,80 @@ fn top_k_cached(
     Ok(top)
 }
 
+/// Préchauffe le cache de vecteurs depuis une connexion déjà ouverte.
+/// Best-effort : ne stocke rien si la base est trop grosse ou change pendant la
+/// lecture (re-vérification de version avant stockage).
+fn prewarm_vector_cache(c: &Connection, db: &Path, embedder: &str, cap: u64) -> Result<()> {
+    let version = db_version(db);
+    let cache = VECTOR_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let g = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = g.as_ref() {
+            if e.embedder == embedder && e.version == version {
+                return Ok(());
+            }
+        }
+    }
+    if let Some(est) = embeddings_bytes_estimate(c, embedder) {
+        if est > cap {
+            return Ok(());
+        }
+    }
+    let data = Arc::new(load_embeddings_contiguous(c, embedder)?);
+    if data.bytes.len() as u64 > cap {
+        return Ok(());
+    }
+    // La base a pu changer pendant la lecture : ne pas cacher du périmé.
+    if db_version(db) != version {
+        return Ok(());
+    }
+    let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some(VectorCacheEntry {
+        embedder: embedder.to_string(),
+        version,
+        data,
+    });
+    Ok(())
+}
+
+/// Lance un thread dédié qui préchauffe le cache de vecteurs (si un embedder
+/// est configuré et que la base tient sous le plafond mémoire). Une seule fois
+/// par process ; les erreurs sont journalisées, jamais fatales.
+pub fn spawn_vector_cache_warm() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let Some(embedder) = crate::memory::embedder_id() else {
+            return;
+        };
+        let cap = vector_cache_limit_bytes();
+        if cap == 0 {
+            return;
+        }
+        let db = db_path();
+        if !db.is_file() {
+            return;
+        }
+        std::thread::spawn(move || {
+            if let Ok(c) = open() {
+                if let Err(e) = prewarm_vector_cache(&c, &db, &embedder, cap) {
+                    crate::logging::log_warn(
+                        "vector_cache_warm_failed",
+                        serde_json::json!({ "error": e.to_string() }),
+                    );
+                }
+            }
+        });
+    });
+}
+
+#[cfg(test)]
+fn vector_cache_warm_for(embedder: &str, db: &Path) -> bool {
+    let version = db_version(db);
+    let cache = VECTOR_CACHE.get_or_init(|| Mutex::new(None));
+    let g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    matches!(g.as_ref(), Some(e) if e.embedder == embedder && e.version == version)
+}
+
 /// Partie 100 % synchrone de la recherche (exécutée hors du runtime async).
 fn search_blocking(
     query: &str,
@@ -3688,6 +3762,53 @@ mod tests {
             let second = top_k_cached(&c, &db, "e", &qv, 10).unwrap();
             assert_eq!(second.len(), 4, "cache non invalide apres ecriture (WAL)");
             assert_eq!(second[0].0, 99, "le nouveau vecteur doit etre premier");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Le préchauffage (thread dédié) doit remplir le cache sans recherche.
+    #[test]
+    fn prewarm_fills_the_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "z0-vwarm-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("k.db");
+        {
+            let c = Connection::open(&db).unwrap();
+            c.pragma_update(None, "journal_mode", "WAL").unwrap();
+            c.execute_batch(
+                "CREATE TABLE embeddings(
+                     knowledge_id INTEGER PRIMARY KEY,
+                     embedder TEXT NOT NULL,
+                     vector BLOB NOT NULL
+                 );
+                 CREATE INDEX embeddings_embedder ON embeddings(embedder);",
+            )
+            .unwrap();
+            {
+                let mut st = c
+                    .prepare(
+                        "INSERT INTO embeddings(knowledge_id, embedder, vector) VALUES (?1,'e',?2)",
+                    )
+                    .unwrap();
+                for i in 0..5i64 {
+                    st.execute(params![i, f32_to_blob(&[1.0, 0.0])]).unwrap();
+                }
+            }
+            assert!(!vector_cache_warm_for("e", &db), "cache deja chaud ?");
+            prewarm_vector_cache(&c, &db, "e", 64 * 1024 * 1024).unwrap();
+            assert!(
+                vector_cache_warm_for("e", &db),
+                "le prewarm n'a pas rempli le cache"
+            );
+            let r = top_k_cached(&c, &db, "e", &[1.0, 0.0], 10).unwrap();
+            assert_eq!(r.len(), 5);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
