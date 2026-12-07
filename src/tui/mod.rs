@@ -9836,6 +9836,44 @@ mod tests {
         );
     }
 
+    /// Mesure un `draw` realiste en streaming : historique long + gros buffer
+    /// live. Sert a isoler le cout du cache de stream dans draw_chat.
+    /// Lancer : `cargo test --release bench_stream_draw -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_stream_draw() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        use std::time::Instant;
+
+        let mut app = test_app();
+        for i in 0..300 {
+            app.messages.push(ChatMessage::user(format!(
+                "Message {i} {}",
+                "contenu de test repete. ".repeat(4)
+            )));
+        }
+        app.streaming = true;
+        app.streaming_text = "ligne de reponse en cours de generation\n".repeat(30_000);
+        app.reasoning_text = "reflexion interne\n".repeat(10_000);
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let mut v = Vec::new();
+        for i in 0..30 {
+            app.streaming_text.push_str(&format!("token {i}\n"));
+            let t = Instant::now();
+            term.draw(|f| draw(f, &mut app)).unwrap();
+            v.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "STREAMDRAW p50 {:.2} ms | max {:.2} ms | live {} o",
+            v[v.len() / 2],
+            v[v.len() - 1],
+            app.streaming_text.len()
+        );
+    }
+
     /// Mesure la scalabilite de `draw` en fonction du nombre de cartes d'outils
     /// (historique fige). Sert a prouver le cout de re-rendu des cartes.
     /// Lancer : `cargo test --release bench_cards_scaling -- --ignored --nocapture`
