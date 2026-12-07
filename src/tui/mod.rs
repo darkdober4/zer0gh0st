@@ -173,6 +173,9 @@ pub struct App {
     pub chat_cache: std::collections::HashMap<(usize, u16, u64), Vec<Line<'static>>>,
     /// Nombre de messages au moment où le cache a été vidé pour la dernière fois.
     pub chat_cache_len: usize,
+    /// Cache de rendu des cartes d'outils : (message, largeur, empreinte carte).
+    /// Evite de re-rendre toutes les cartes a chaque frame.
+    pub card_cache: std::collections::HashMap<(usize, u16, u64), Vec<Line<'static>>>,
     /// Empreintes des messages : (hash, longueur du contenu, déplié).
     /// Évite de re-hacher tout l'historique à chaque frame.
     pub fingerprints: Vec<Option<(u64, usize, bool)>>,
@@ -464,6 +467,7 @@ pub async fn run(
         block_ranges: Vec::new(),
         chat_cache: std::collections::HashMap::new(),
         chat_cache_len: 0,
+        card_cache: std::collections::HashMap::new(),
         fingerprints: Vec::new(),
         tokens_cache: std::cell::Cell::new(None),
         mode: crate::fun::Mode::Chat,
@@ -5794,6 +5798,7 @@ fn handle_ui(ev: UiEvent, app: &mut App) {
                     c.status = risk::ToolCallStatus::Done { ms: 0 };
                 }
                 app.chat_cache.clear();
+                app.card_cache.clear();
                 app.chat_cache_len = usize::MAX;
             }
         }
@@ -7042,26 +7047,37 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) {
 
     // Passe 1 : s'assurer que chaque message est rendu (cache) et compter ses
     // lignes. Aucune ligne n'est clonee ici : cout O(nb messages), pas O(lignes).
+    if app.card_cache.len() > 4 * app.card_by_msg.len() + 64 {
+        app.card_cache.clear();
+    }
     let mut counts: Vec<usize> = Vec::with_capacity(n_msgs);
     let mut is_block: Vec<bool> = Vec::with_capacity(n_msgs);
+    let mut is_card: Vec<bool> = Vec::with_capacity(n_msgs);
     let mut keys: Vec<Option<(usize, u16, u64)>> = Vec::with_capacity(n_msgs);
-    let mut card_cache: std::collections::HashMap<usize, Vec<Line<'static>>> =
-        std::collections::HashMap::new();
     {
         let App {
             messages,
             chat_cache,
+            card_cache,
             card_by_msg,
             fingerprints,
             ..
         } = app;
         for (mi, m) in messages.iter().enumerate() {
             if let Some(card) = card_by_msg.get(&mi) {
-                let v = cards::render_card_lines(card, width);
-                counts.push(v.len());
+                let key = (mi, width, card_fingerprint(card));
+                let c = if let Some(v) = card_cache.get(&key) {
+                    v.len()
+                } else {
+                    let v = cards::render_card_lines(card, width);
+                    let n = v.len();
+                    card_cache.insert(key, v);
+                    n
+                };
+                counts.push(c);
                 is_block.push(true);
-                keys.push(None);
-                card_cache.insert(mi, v);
+                is_card.push(true);
+                keys.push(Some(key));
                 continue;
             }
             let text: &str = m.content.as_deref().unwrap_or("");
@@ -7100,6 +7116,7 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) {
             let c = chat_cache.get(&key).map(|v| v.len()).unwrap_or(0);
             counts.push(c);
             is_block.push(m.role == "tool");
+            is_card.push(false);
             keys.push(Some(key));
         }
     }
@@ -7169,6 +7186,7 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) {
     {
         let App {
             chat_cache,
+            card_cache,
             block_ranges,
             ..
         } = app;
@@ -7190,10 +7208,13 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) {
                         mi,
                     ));
                 }
-                if let Some(v) = card_cache.get(&mi) {
-                    visible.extend(v[from..to].iter().cloned());
-                } else if let Some(key) = keys[mi] {
-                    if let Some(v) = chat_cache.get(&key) {
+                if let Some(key) = keys[mi] {
+                    let cached = if is_card[mi] {
+                        card_cache.get(&key)
+                    } else {
+                        chat_cache.get(&key)
+                    };
+                    if let Some(v) = cached {
                         visible.extend(v[from..to].iter().cloned());
                     }
                 }
@@ -7232,6 +7253,72 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) {
 
 /// Empreinte courte d'un message : invalide le cache si le contenu ou l'état
 /// déplié change. FNV-1a, O(n) mais bien moins cher que re-découper le texte.
+/// Empreinte d'une carte d'outil : invalide son cache de rendu si un champ
+/// change (statut, apercu, portee...). FNV-1a, sans allocation.
+fn card_fingerprint(c: &cards::ToolCard) -> u64 {
+    fn mix(h: &mut u64, b: u8) {
+        *h ^= b as u64;
+        *h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    fn mix_str(h: &mut u64, s: &str) {
+        for &b in s.as_bytes() {
+            mix(h, b);
+        }
+        mix(h, 0xff);
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    mix_str(&mut h, &c.id);
+    mix_str(&mut h, &c.verb);
+    mix_str(&mut h, &c.target);
+    mix(
+        &mut h,
+        match c.risk {
+            risk::RiskLevel::ReadOnly => 0,
+            risk::RiskLevel::Write => 1,
+            risk::RiskLevel::Delete => 2,
+            risk::RiskLevel::Network => 3,
+            risk::RiskLevel::Shell => 4,
+        },
+    );
+    match &c.status {
+        risk::ToolCallStatus::Pending => mix(&mut h, 10),
+        risk::ToolCallStatus::AwaitingConfirmation => mix(&mut h, 11),
+        risk::ToolCallStatus::Running => mix(&mut h, 12),
+        risk::ToolCallStatus::Done { ms } => {
+            mix(&mut h, 13);
+            for b in ms.to_le_bytes() {
+                mix(&mut h, b);
+            }
+        }
+        risk::ToolCallStatus::Failed(m) => {
+            mix(&mut h, 14);
+            mix_str(&mut h, m);
+        }
+        risk::ToolCallStatus::Blocked(m) => {
+            mix(&mut h, 15);
+            mix_str(&mut h, m);
+        }
+    }
+    match &c.scope {
+        Some(x) => {
+            mix(&mut h, 20);
+            mix_str(&mut h, x);
+        }
+        None => mix(&mut h, 21),
+    }
+    match &c.cwd {
+        Some(x) => {
+            mix(&mut h, 30);
+            mix_str(&mut h, x);
+        }
+        None => mix(&mut h, 31),
+    }
+    for p in &c.preview {
+        mix_str(&mut h, p);
+    }
+    h
+}
+
 fn fingerprint(m: &ChatMessage) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |b: u8| {
@@ -8261,6 +8348,7 @@ fn draw_footer_legacy(f: &mut Frame, area: Rect, app: &mut App) {
 /// Invalide les vues indexées par position quand l'historique est remplacé.
 fn reset_message_views(app: &mut App) {
     app.chat_cache.clear();
+    app.card_cache.clear();
     app.chat_cache_len = usize::MAX;
     app.fingerprints.clear();
     app.card_by_msg.clear();
@@ -8612,6 +8700,7 @@ mod tests {
             block_ranges: vec![],
             chat_cache: std::collections::HashMap::new(),
             chat_cache_len: 0,
+            card_cache: std::collections::HashMap::new(),
             fingerprints: Vec::new(),
             mode: crate::fun::Mode::Chat,
             radio: crate::fun::radio::Radio::new(),
@@ -9745,6 +9834,50 @@ mod tests {
             !text.contains("MARQUEUR299"),
             "le dernier ne doit pas etre visible"
         );
+    }
+
+    /// Mesure la scalabilite de `draw` en fonction du nombre de cartes d'outils
+    /// (historique fige). Sert a prouver le cout de re-rendu des cartes.
+    /// Lancer : `cargo test --release bench_cards_scaling -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_cards_scaling() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        use std::time::Instant;
+
+        for n in [100usize, 500, 2_000] {
+            let mut app = test_app();
+            for i in 0..n {
+                app.messages.push(ChatMessage::tool_result(
+                    format!("c{i}"),
+                    format!("sortie {i}\n+ ligne ajoutee\n- ligne retiree"),
+                ));
+                let mut card = cards::ToolCard::new(
+                    format!("m{i}"),
+                    "Modifier",
+                    format!("src/fichier_{i}.rs"),
+                    risk::RiskLevel::Write,
+                );
+                card.status = risk::ToolCallStatus::Running;
+                card.preview = vec!["+ ajout".to_string(), "- retrait".to_string()];
+                app.card_by_msg.insert(i, card);
+            }
+            let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            term.draw(|f| draw(f, &mut app)).unwrap();
+            let mut v = Vec::new();
+            for _ in 0..15 {
+                let t = Instant::now();
+                term.draw(|f| draw(f, &mut app)).unwrap();
+                v.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!(
+                "CARDS n={n:>4}: p50 {:.2} ms | max {:.2} ms",
+                v[v.len() / 2],
+                v[v.len() - 1]
+            );
+        }
     }
 
     /// Mesure la scalabilite de `draw` en fonction du nombre de messages
