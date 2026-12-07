@@ -16,7 +16,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::oneshot;
 
 use crate::mods;
+#[allow(unused_imports)]
 use crate::util::cosine;
+#[allow(unused_imports)]
+use crate::util::cosine_le_bytes;
 
 /// Fichier SQLite de la base de connaissance.
 ///
@@ -1301,10 +1304,9 @@ fn by_score_desc(a: &(i64, f32), b: &(i64, f32)) -> std::cmp::Ordering {
 /// Nombre de vecteurs lus par paquet pendant une recherche.
 const VECTOR_SCAN_BATCH: usize = 4096;
 
-/// Lit les embeddings par paquets et ne conserve que le top-k.
-///
-/// L'ancienne version collectait **tous** les BLOB (`Vec<(i64, Vec<u8>)>`)
-/// avant de scorer : mémoire et allocations proportionnelles à la base.
+/// Lit les embeddings par paquets dans un **buffer contigu** (ids + offsets +
+/// octets), puis score en parallele. Aucune allocation par ligne : l'ancienne
+/// version faisait `r.get::<Vec<u8>>()` (un `Vec` par vecteur).
 fn top_k_by_cosine(
     c: &Connection,
     embedder: &str,
@@ -1316,20 +1318,35 @@ fn top_k_by_cosine(
     }
     let mut stmt = c.prepare("SELECT knowledge_id, vector FROM embeddings WHERE embedder = ?1")?;
     let mut rows = stmt.query(params![embedder])?;
-    let mut batch: Vec<(i64, Vec<u8>)> = Vec::with_capacity(VECTOR_SCAN_BATCH);
+
+    let mut ids: Vec<i64> = Vec::with_capacity(VECTOR_SCAN_BATCH);
+    let mut offsets: Vec<usize> = Vec::with_capacity(VECTOR_SCAN_BATCH + 1);
+    let mut bytes: Vec<u8> = Vec::new();
     let mut top: Vec<(i64, f32)> = Vec::with_capacity(limit.saturating_add(VECTOR_SCAN_BATCH));
+
     loop {
-        batch.clear();
-        while batch.len() < VECTOR_SCAN_BATCH {
+        ids.clear();
+        offsets.clear();
+        bytes.clear();
+        offsets.push(0);
+        while ids.len() < VECTOR_SCAN_BATCH {
             match rows.next()? {
-                Some(r) => batch.push((r.get(0)?, r.get(1)?)),
+                Some(r) => {
+                    ids.push(r.get(0)?);
+                    let blob = match r.get_ref(1)? {
+                        rusqlite::types::ValueRef::Blob(b) => b,
+                        _ => &[][..],
+                    };
+                    bytes.extend_from_slice(blob);
+                    offsets.push(bytes.len());
+                }
                 None => break,
             }
         }
-        if batch.is_empty() {
+        if ids.is_empty() {
             break;
         }
-        top.extend(score_rows(qv, &batch));
+        top.extend(score_contiguous(qv, &ids, &offsets, &bytes));
         if top.len() > limit {
             top.select_nth_unstable_by(limit, by_score_desc);
             top.truncate(limit);
@@ -1339,42 +1356,67 @@ fn top_k_by_cosine(
     Ok(top)
 }
 
-/// Score cosinus des embeddings. Décode chaque BLOB dans un buffer réutilisé
-/// (pas de `Vec` par ligne) et répartit le travail sur plusieurs threads
-/// au-delà d'un seuil. Le résultat reste dans l'ordre des lignes.
-fn score_rows(qv: &[f32], rows: &[(i64, Vec<u8>)]) -> Vec<(i64, f32)> {
-    fn score_into(qv: &[f32], part: &[(i64, Vec<u8>)], out: &mut Vec<(i64, f32)>) {
-        let mut buf = Vec::with_capacity(qv.len());
-        for (id, blob) in part {
-            buf.clear();
-            buf.extend(
-                blob.as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| f32::from_le_bytes(*c)),
-            );
-            out.push((*id, cosine(qv, &buf)));
+/// Score cosinus d'un paquet contigu : `bytes[offsets[i]..offsets[i+1]]` est le
+/// BLOB du vecteur `ids[i]`. Repartit le travail sur plusieurs threads au-dela
+/// d'un seuil ; le resultat reste dans l'ordre des lignes.
+fn score_contiguous(qv: &[f32], ids: &[i64], offsets: &[usize], bytes: &[u8]) -> Vec<(i64, f32)> {
+    fn score_range(
+        qv: &[f32],
+        ids: &[i64],
+        offsets: &[usize],
+        bytes: &[u8],
+        range: std::ops::Range<usize>,
+        out: &mut Vec<(i64, f32)>,
+    ) {
+        // x86_64 little-endian : cosinus fusionne directement sur les octets du
+        // BLOB (aucun Vec<f32> intermediaire). Ailleurs : decode + cosinus
+        // vectorise (NEON/repli).
+        #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+        {
+            for i in range {
+                out.push((
+                    ids[i],
+                    cosine_le_bytes(qv, &bytes[offsets[i]..offsets[i + 1]]),
+                ));
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_endian = "little")))]
+        {
+            let mut buf = Vec::with_capacity(qv.len());
+            for i in range {
+                let blob = &bytes[offsets[i]..offsets[i + 1]];
+                buf.clear();
+                buf.extend(
+                    blob.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| f32::from_le_bytes(*c)),
+                );
+                out.push((ids[i], cosine(qv, &buf)));
+            }
         }
     }
 
+    let n = ids.len();
     let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
+        .map(|x| x.get())
         .unwrap_or(1)
         .min(PARALLEL_SCORE_MAX_THREADS);
-    if rows.len() < PARALLEL_SCORE_MIN || threads <= 1 {
-        let mut out = Vec::with_capacity(rows.len());
-        score_into(qv, rows, &mut out);
+    if n < PARALLEL_SCORE_MIN || threads <= 1 {
+        let mut out = Vec::with_capacity(n);
+        score_range(qv, ids, offsets, bytes, 0..n, &mut out);
         return out;
     }
-    let chunk = rows.len().div_ceil(threads);
-    let mut out = Vec::with_capacity(rows.len());
+    let chunk = n.div_ceil(threads);
+    let mut out = Vec::with_capacity(n);
     std::thread::scope(|scope| {
-        let handles: Vec<_> = rows
-            .chunks(chunk)
-            .map(|part| {
+        let handles: Vec<_> = (0..n)
+            .step_by(chunk)
+            .map(|start| {
+                let end = (start + chunk).min(n);
                 scope.spawn(move || {
-                    let mut local = Vec::with_capacity(part.len());
-                    score_into(qv, part, &mut local);
+                    let mut local = Vec::with_capacity(end - start);
+                    score_range(qv, ids, offsets, bytes, start..end, &mut local);
                     local
                 })
             })
@@ -2885,14 +2927,19 @@ mod tests {
     #[test]
     fn score_rows_is_ordered_and_matches_cosine() {
         let qv = vec![1.0f32, 2.0, 3.0];
-        let rows: Vec<(i64, Vec<u8>)> = (0..600)
-            .map(|i| {
-                let v = vec![i as f32 * 0.01, 1.0, 0.5];
-                (i as i64, f32_to_blob(&v))
-            })
-            .collect();
-        let scored = score_rows(&qv, &rows);
-        assert_eq!(scored.len(), rows.len());
+        let n = 600usize;
+        let mut ids: Vec<i64> = Vec::with_capacity(n);
+        let mut offsets: Vec<usize> = Vec::with_capacity(n + 1);
+        let mut bytes: Vec<u8> = Vec::new();
+        offsets.push(0);
+        for i in 0..n {
+            let v = vec![i as f32 * 0.01, 1.0, 0.5];
+            ids.push(i as i64);
+            bytes.extend_from_slice(&f32_to_blob(&v));
+            offsets.push(bytes.len());
+        }
+        let scored = score_contiguous(&qv, &ids, &offsets, &bytes);
+        assert_eq!(scored.len(), n);
         for (i, (id, score)) in scored.iter().enumerate() {
             assert_eq!(*id, i as i64);
             let v = vec![i as f32 * 0.01, 1.0, 0.5];
@@ -3365,6 +3412,59 @@ mod tests {
         assert_eq!(src, "/b/g.txt");
     }
 
+    /// Mesure le cout d'une recherche vectorielle (lecture BLOB + decode +
+    /// cosinus) vs le nombre de vecteurs. Lancer :
+    /// `cargo test --release bench_vector_search -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_vector_search() {
+        use std::time::Instant;
+
+        let dim = 1024usize;
+        let qv: Vec<f32> = (0..dim)
+            .map(|i| ((i * 37) % 1000) as f32 / 1000.0)
+            .collect();
+        for n in [1_000usize, 10_000, 50_000] {
+            let c = Connection::open_in_memory().unwrap();
+            c.execute_batch(
+                "CREATE TABLE embeddings(
+                     knowledge_id INTEGER PRIMARY KEY,
+                     embedder TEXT NOT NULL,
+                     vector BLOB NOT NULL
+                 );",
+            )
+            .unwrap();
+            c.execute_batch("BEGIN").unwrap();
+            {
+                let mut st = c
+                    .prepare(
+                        "INSERT INTO embeddings(knowledge_id, embedder, vector) VALUES (?1,'e',?2)",
+                    )
+                    .unwrap();
+                let mut blob = Vec::with_capacity(dim * 4);
+                for i in 0..n {
+                    blob.clear();
+                    for j in 0..dim {
+                        blob.extend_from_slice(
+                            &(((i * 31 + j) as f32 * 0.0001).sin()).to_le_bytes(),
+                        );
+                    }
+                    st.execute(params![i as i64, &blob]).unwrap();
+                }
+            }
+            c.execute_batch("COMMIT").unwrap();
+
+            let _ = top_k_by_cosine(&c, "e", &qv, 10).unwrap(); // warmup
+            let iters = 5;
+            let t = Instant::now();
+            for _ in 0..iters {
+                let _ = top_k_by_cosine(&c, "e", &qv, 10).unwrap();
+            }
+            let ms = t.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+            println!("VSEARCH n={n:>6}: {ms:>8.2} ms/query (dim {dim})");
+        }
+    }
+
     #[test]
     fn top_k_batches_matches_full_scan() {
         fn full_scan(c: &Connection, embedder: &str, qv: &[f32], limit: usize) -> Vec<(i64, f32)> {
@@ -3375,7 +3475,18 @@ mod tests {
                 .unwrap()
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .unwrap();
-            let mut v = score_rows(qv, &rows);
+            let mut v: Vec<(i64, f32)> = rows
+                .iter()
+                .map(|(id, blob)| {
+                    let buf: Vec<f32> = blob
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| f32::from_le_bytes(*c))
+                        .collect();
+                    (*id, cosine(qv, &buf))
+                })
+                .collect();
             if v.len() > limit {
                 v.select_nth_unstable_by(limit, by_score_desc);
                 v.truncate(limit);
