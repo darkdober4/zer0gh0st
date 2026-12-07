@@ -9647,4 +9647,107 @@ mod tests {
         // Garde-fou : le cache doit couvrir l'historique figé.
         assert!(misses > 0, "cache vide : l'invalidation ne fonctionne pas");
     }
+
+    /// Bench EQUITABLE avant/apres : croissance reelle du stream (0 -> ~1,29 Mo)
+    /// au fil des frames. Compare le rendu COMPLET a chaque frame (ancien) au
+    /// rendu incremental (nouveau), avec le meme historique et le meme widget.
+    /// Lancer : `cargo test --release fair_stream_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn fair_stream_bench() {
+        use ratatui::backend::TestBackend;
+        use ratatui::widgets::Paragraph;
+        use ratatui::Terminal;
+        use std::time::Instant;
+
+        let w = 120usize;
+        let dim = false;
+        let prefix = " \u{1f5b3} ";
+        let pcolor = theme::accent();
+
+        // Historique fixe, identique pour les deux chemins (200 messages).
+        let mut history: Vec<Line<'static>> = Vec::new();
+        for i in 0..200 {
+            let body = format!(
+                "Message {i}. {}",
+                "Le cache increment evite de re-rendre tout l'historique. ".repeat(2)
+            );
+            let role = match i % 3 {
+                0 => "user",
+                1 => "assistant",
+                _ => "tool",
+            };
+            push_message(&mut history, role, &body, w);
+        }
+
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut cache = StreamCache::default();
+        let mut text = String::new();
+
+        let total_lines = 30_000usize; // ~1,29 Mo a ~43 octets/ligne
+        let frames = 500usize;
+        let per_frame = total_lines / frames;
+
+        let mut old = Vec::with_capacity(frames);
+        let mut new = Vec::with_capacity(frames);
+
+        for f in 0..frames {
+            for k in 0..per_frame {
+                let idx = f * per_frame + k;
+                text.push_str(&format!("ligne {idx} de reponse en cours de generation\n"));
+            }
+
+            // Ancien comportement : re-rendu COMPLET du buffer a chaque frame.
+            let t = Instant::now();
+            term.draw(|fr| {
+                let mut lines = history.clone();
+                push_block_state(&mut lines, prefix, pcolor, &text, w, None, dim, true, None);
+                lines.push(Line::from(""));
+                let scroll = lines.len().saturating_sub(40) as u16;
+                fr.render_widget(Paragraph::new(lines).scroll((scroll, 0)), fr.area());
+            })
+            .unwrap();
+            old.push(t.elapsed().as_secs_f64() * 1000.0);
+
+            // Nouveau comportement : rendu incremental ancre sur le buffer complet.
+            let t = Instant::now();
+            term.draw(|fr| {
+                let mut lines = history.clone();
+                let r = render_stream_cached(&mut cache, prefix, pcolor, &text, w, dim);
+                lines.extend(r);
+                let scroll = lines.len().saturating_sub(40) as u16;
+                fr.render_widget(Paragraph::new(lines).scroll((scroll, 0)), fr.area());
+            })
+            .unwrap();
+            new.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        let stat = |v: &[f64]| {
+            let mut s = v.to_vec();
+            s.sort_by(|x, y| x.partial_cmp(y).unwrap());
+            let total: f64 = s.iter().sum();
+            let pct = |p: f64| s[((s.len() as f64 * p) as usize).min(s.len() - 1)];
+            (total, s[0], pct(0.50), pct(0.99), s[s.len() - 1])
+        };
+        let (ot, of, o50, o99, om) = stat(&old);
+        let (nt, nf, n50, n99, nm) = stat(&new);
+        println!(
+            "FAIR old : total {ot:.0} ms | 1re {of:.2} | p50 {o50:.2} | p99 {o99:.2} | max {om:.2}"
+        );
+        println!(
+            "FAIR new : total {nt:.0} ms | 1re {nf:.2} | p50 {n50:.2} | p99 {n99:.2} | max {nm:.2}"
+        );
+        println!(
+            "FAIR gain: total x{:.1} | p50 x{:.1} | p99 x{:.1} | {} lignes, {} o",
+            ot / nt.max(0.001),
+            o50 / n50.max(0.001),
+            o99 / n99.max(0.001),
+            text.lines().count(),
+            text.len()
+        );
+        assert!(
+            nt < ot,
+            "le rendu incremental doit couter moins que le complet"
+        );
+    }
 }
